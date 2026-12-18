@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+
 import numpy as np
 import torch
 
@@ -38,6 +39,7 @@ def simulate_and_profile(
     sample_data: torch.Tensor,
     timesteps: int = 32,
     beta: float = 0.9,
+    output_spiking: bool = True,
 ) -> ProfileReport:
     """Run a pure-NumPy LIF simulation over T timesteps and estimate SynOp energy."""
     x_in = sample_data.detach().cpu().numpy().astype(np.float32)
@@ -45,38 +47,45 @@ def simulate_and_profile(
     x_in = x_in.reshape(batch_size, -1)
 
     ann_macs = sum(layer.in_features * layer.out_features for layer in graph.layers)
+    first_layer = graph.layers[0]
+    first_layer_macs = first_layer.in_features * first_layer.out_features
+
+    # Static continuous inputs are projected once through Layer 0 (billed as FP32 MACs)
+    first_current = x_in @ first_layer.weight.T + first_layer.bias
+
     membranes = [
         np.zeros((batch_size, layer.out_features), dtype=np.float32)
         for layer in graph.layers
     ]
-
-    total_synops = 0.0
+    total_hidden_synops = 0.0
     total_spikes = 0.0
     total_neuron_steps = 0
 
     for _t in range(timesteps):
-        signal = x_in
+        signal = None
         for idx, layer in enumerate(graph.layers):
             if idx == 0:
-                # First layer receives continuous input current per timestep
-                total_synops += float(np.count_nonzero(signal) * layer.out_features)
+                current = first_current
             else:
-                # Hidden layers only trigger SynOps on incoming spikes
-                total_synops += float(np.sum(signal) * layer.out_features)
+                total_hidden_synops += float(np.sum(signal) * layer.out_features)
+                current = signal @ layer.weight.T + layer.bias
 
-            current = signal @ layer.weight.T + layer.bias
             membranes[idx] = beta * membranes[idx] + current
+            is_last = idx == len(graph.layers) - 1
+            if layer.has_relu or (is_last and output_spiking):
+                spikes = (membranes[idx] >= layer.v_threshold).astype(np.float32)
+                membranes[idx] -= spikes * layer.v_threshold  # soft reset
+                total_spikes += float(np.sum(spikes))
+                total_neuron_steps += batch_size * layer.out_features
+                signal = spikes
+            else:
+                signal = membranes[idx]
 
-            spikes = (membranes[idx] >= layer.v_threshold).astype(np.float32)
-            membranes[idx] -= spikes * layer.v_threshold  # soft reset
-
-            total_spikes += float(np.sum(spikes))
-            total_neuron_steps += batch_size * layer.out_features
-            signal = spikes
-
-    synops_per_sample = total_synops / batch_size
+    synops_per_sample = total_hidden_synops / batch_size
     ann_energy_nj = (ann_macs * PJ_PER_FP32_MAC) / 1000.0
-    snn_energy_nj = (synops_per_sample * PJ_PER_SYNOP_AC) / 1000.0
+    snn_energy_nj = (
+        first_layer_macs * PJ_PER_FP32_MAC + synops_per_sample * PJ_PER_SYNOP_AC
+    ) / 1000.0
     reduction = ann_energy_nj / max(snn_energy_nj, 1e-9)
     mean_mse = float(np.mean([l.quant_mse for l in graph.layers]))
 
