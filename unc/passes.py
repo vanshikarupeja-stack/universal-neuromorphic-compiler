@@ -44,23 +44,20 @@ def balance_thresholds_pass(
     """Data-based normalization (Diehl et al.) keeping analog comparator thresholds at 1.0."""
     x = calibration_data.detach().cpu().numpy().astype(np.float32)
     x = x.reshape(x.shape[0], -1)
-
     prev_scale = 1.0
 
     for layer in graph.layers:
+        # Compute unscaled pre-activations against original weights/biases
         z = x @ layer.weight.T + layer.bias
-
         if layer.has_relu:
             act = np.maximum(0.0, z)
             scale = float(np.percentile(act, percentile))
             if scale < 1e-6:
                 scale = 1.0
-
             layer.weight = (layer.weight * (prev_scale / scale)).astype(np.float32)
             layer.bias = (layer.bias / scale).astype(np.float32)
             layer.v_threshold = 1.0
-
-            x = act / scale
+            x = act  # Keep calibration activations unscaled for next layer
             prev_scale = scale
         else:
             # Preserve exact logits on final non-ReLU readout layer
